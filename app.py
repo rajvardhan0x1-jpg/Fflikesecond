@@ -33,7 +33,7 @@ OB55_X_UNITY_VERSION  = "2018.4.12f1"
 OB55_RELEASE_VERSION  = "OB55"
 
 KEY_LIMIT       = 90
-TOKEN_CACHE_TTL = 4 * 60 * 60  # 4 Hours exact
+TOKEN_CACHE_TTL = 4 * 60 * 60
 BASE_DIR        = os.path.dirname(os.path.abspath(__file__))
 
 # ============== APP =============
@@ -234,7 +234,6 @@ async def send_like(session, encrypted_uid, token, url):
 
 
 async def process_account(session, target_uid, encrypted_uid, account, url, semaphore):
-    """हर एक अकाउंट अलग से चलेगा — एक फेल होने पर दूसरे पर असर नहीं पड़ेगा"""
     async with semaphore:
         try:
             token, token_status = await get_valid_token(session, account['uid'], account['password'])
@@ -254,14 +253,14 @@ async def process_account(session, target_uid, encrypted_uid, account, url, sema
             return {"uid": account['uid'], "status": 500, "reason": f"ERR:{type(e).__name__}"}
 
 
-async def send_all_likes(target_uid, server_name, url, accounts):
+async def send_all_likes(target_uid, server_name, url, accounts, max_likes=None):
     protobuf_message = create_protobuf_message(target_uid, server_name)
     encrypted_uid    = encrypt_message(protobuf_message)
 
     already_liked = liked_cache.get(target_uid, set())
     fresh_accounts = [acc for acc in accounts if acc['uid'] not in already_liked]
 
-    print(f"📊 Total: {len(accounts)} | Fresh: {len(fresh_accounts)} | Already Liked: {len(already_liked)}")
+    print(f"📊 Total: {len(accounts)} | Fresh: {len(fresh_accounts)} | Already Liked: {len(already_liked)} | MaxLikes: {max_likes}")
 
     if not fresh_accounts:
         return {
@@ -270,13 +269,18 @@ async def send_all_likes(target_uid, server_name, url, accounts):
             'total_accounts': len(accounts),
             'already_liked_cached': len(already_liked),
             'attempted_now': 0,
+            'max_likes_cap': max_likes,
             'failure_reasons': {}
         }
 
     random.shuffle(fresh_accounts)
-    semaphore = asyncio.Semaphore(25)
-    batch = fresh_accounts[:2000]
 
+    if max_likes is not None and int(max_likes) > 0:
+        batch = fresh_accounts[:int(max_likes)]
+    else:
+        batch = fresh_accounts[:2000]
+
+    semaphore = asyncio.Semaphore(5 if max_likes else 25)
     connector = aiohttp.TCPConnector(ssl=False, limit=50)
     async with aiohttp.ClientSession(connector=connector) as session:
         tasks = [
@@ -306,12 +310,12 @@ async def send_all_likes(target_uid, server_name, url, accounts):
         'total_accounts': len(accounts),
         'already_liked_cached': len(already_liked),
         'attempted_now': len(batch),
+        'max_likes_cap': max_likes,
         'failure_reasons': dict(failure_reasons)
     }
 
 
 async def find_working_check_token(accounts):
-    """सभी अकाउंट्स में से जो भी पहला अकाउंट काम कर रहा हो, उससे टोकन निकालेगा"""
     connector = aiohttp.TCPConnector(ssl=False)
     async with aiohttp.ClientSession(connector=connector) as session:
         for account in accounts:
@@ -331,7 +335,7 @@ def home():
         "token_cache_ttl": f"{TOKEN_CACHE_TTL}s (4 hours)",
         "channel": "t.me/rajvardhan_12",
         "endpoints": {
-            "/like": "?uid=UID&server_name=IND&key=raj",
+            "/like": "?uid=UID&server_name=IND&key=raj&max_likes=5",
             "/reset-cache": "?key=raj",
         },
     })
@@ -339,10 +343,11 @@ def home():
 
 @app.route('/like', methods=['GET'])
 def handle_requests():
-    uid         = request.args.get("uid")
-    server_name = request.args.get("server_name", "").upper()
-    key         = request.args.get("key")
-    client_ip   = request.remote_addr or "unknown"
+    uid           = request.args.get("uid")
+    server_name   = request.args.get("server_name", "").upper()
+    key           = request.args.get("key")
+    max_likes_arg = request.args.get("max_likes")
+    client_ip     = request.remote_addr or "unknown"
 
     if key != API_KEY:
         return jsonify({"error": "Invalid or missing API key 🔑"}), 403
@@ -353,11 +358,14 @@ def handle_requests():
     if server_name not in valid_servers:
         return jsonify({"error": f"Invalid server. Use: {valid_servers}"}), 400
 
+    max_likes = None
+    if max_likes_arg is not None and str(max_likes_arg).strip().isdigit() and int(max_likes_arg) > 0:
+        max_likes = int(max_likes_arg)
+
     accounts = load_accounts(server_name)
     if not accounts:
         return jsonify({"error": f"No accounts found for server {server_name}"}), 500
 
-    # ===== Daily limit =====
     today_midnight = get_today_midnight_timestamp()
     count, last_reset = tracker[client_ip]
     if last_reset < today_midnight:
@@ -367,14 +375,12 @@ def handle_requests():
         return jsonify({"error": "Daily limit reached",
                         "remains": f"(0/{KEY_LIMIT})"}), 429
 
-    # ===== Get a working check token (scans all accounts, not just first 5) =====
     check_token = run_async(find_working_check_token(accounts))
     if not check_token:
         return jsonify({"error": "Token generation failed - no valid accounts working"}), 500
 
     encrypted_uid = enc(uid)
 
-    # ===== Before like =====
     before = get_player_info(encrypted_uid, server_name, check_token)
     if before is None:
         return jsonify({"error": "Invalid UID or server", "status": 0}), 200
@@ -384,14 +390,11 @@ def handle_requests():
     except Exception:
         return jsonify({"error": "Data parsing failed", "status": 0}), 200
 
-    # ===== Send likes across all accounts independently =====
     like_url = _like_url(server_name)
-    send_stats = run_async(send_all_likes(uid, server_name, like_url, accounts))
+    send_stats = run_async(send_all_likes(uid, server_name, like_url, accounts, max_likes=max_likes))
 
-    # सर्वर को लाइक काउंट अपडेट करने के लिए छोटा सा समय दें
     time.sleep(1.5)
 
-    # ===== After like =====
     after = get_player_info(encrypted_uid, server_name, check_token)
     if after is None:
         return jsonify({"error": "Could not verify likes after command",
@@ -423,6 +426,7 @@ def handle_requests():
             "AccountsStats": {
                 "TotalAccounts":       send_stats['total_accounts'],
                 "AttemptedNow":        send_stats['attempted_now'],
+                "MaxLikesCap":         send_stats['max_likes_cap'],
                 "HTTP_200_Success":    send_stats['http_200_success'],
                 "FailedAccounts":      send_stats['failed'],
                 "AlreadyLikedCached":  send_stats['already_liked_cached'],
@@ -449,8 +453,4 @@ def reset_cache():
 if __name__ == '__main__':
     print("🚀 Server started - Smart Like System! (OB55 | 4H Token Cache)")
     print(f"⏱️  Token Cache TTL = {TOKEN_CACHE_TTL}s (4 hours)")
-    print("📁 Account files:")
-    print("   - accounts_ind.json (IND)")
-    print("   - accounts_br.json  (BR/US/SAC/NA)")
-    print("   - accounts_bd.json  (BD/RU)")
     app.run(host='0.0.0.0', port=5069, debug=False, use_reloader=False)
