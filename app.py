@@ -15,9 +15,8 @@ from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 import random
 import os
-
-import jwt
 import urllib3
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ============ CONFIG ==============
@@ -34,7 +33,7 @@ OB55_X_UNITY_VERSION  = "2018.4.12f1"
 OB55_RELEASE_VERSION  = "OB55"
 
 KEY_LIMIT       = 90
-TOKEN_CACHE_TTL = 7 * 60 * 60 
+TOKEN_CACHE_TTL = 4 * 60 * 60  # 4 Hours exact
 BASE_DIR        = os.path.dirname(os.path.abspath(__file__))
 
 # ============== APP =============
@@ -62,7 +61,6 @@ def get_today_midnight_timestamp():
 
 
 def _account_file(server_name):
-    """Map server_name -> JSON account file"""
     if server_name == "IND":
         return os.path.join(BASE_DIR, "accounts_ind.json")
     elif server_name in {"BR", "US", "SAC", "NA"}:
@@ -111,40 +109,38 @@ def load_accounts(server_name):
     return accounts
 
 
-async def generate_jwt_token(uid, password):
+async def generate_jwt_token(session, uid, password):
     try:
         url = f"{JWT_API_URL}?uid={uid}&password={password}"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=24) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    if isinstance(data, dict):
-                        return data.get('jwt_token') or data.get('token')
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=20), ssl=False) as response:
+            if response.status == 200:
+                data = await response.json(content_type=None)
+                if isinstance(data, dict):
+                    return data.get('jwt_token') or data.get('token'), "OK"
+            return None, f"JWT_HTTP_{response.status}"
+    except asyncio.TimeoutError:
+        return None, "JWT_TIMEOUT"
     except Exception as e:
-        print(f"[JWT ERR] {e}")
-    return None
+        return None, f"JWT_ERR:{type(e).__name__}"
 
 
-async def get_valid_token(uid, password):
+async def get_valid_token(session, uid, password):
     if uid in TOKEN_CACHE:
         cached = TOKEN_CACHE[uid]
         remaining = (cached["expires_at"] - datetime.now(timezone.utc)).total_seconds()
         if remaining > 0:
-            print(f"♻️ [CACHE HIT] UID {uid} — valid for {int(remaining)}s more")
-            return cached["token"]
-        else:
-            print(f"⏰ [CACHE EXPIRED] UID {uid} — regenerating token")
+            return cached["token"], "CACHE_HIT"
 
-    token = await generate_jwt_token(uid, password)
+    token, reason = await generate_jwt_token(session, uid, password)
     if not token:
-        return None
+        return None, reason
 
     TOKEN_CACHE[uid] = {
         "token": token,
         "expires_at": datetime.now(timezone.utc) + timedelta(seconds=TOKEN_CACHE_TTL),
     }
     print(f"🆕 [CACHE STORED] UID {uid} — cached for 4 hours")
-    return token
+    return token, "FRESH_TOKEN"
 
 
 def encrypt_message(plaintext):
@@ -209,7 +205,7 @@ def get_player_info(encrypted_uid, server_name, token):
         edata = bytes.fromhex(encrypted_uid)
         url = f"{_client_url(server_name)}/GetPlayerPersonalShow"
         response = requests.post(url, data=edata, headers=_get_headers(token),
-                                 verify=False, timeout=10)
+                                 verify=False, timeout=12)
         return decode_protobuf(response.content)
     except Exception:
         return None
@@ -219,68 +215,111 @@ def _like_url(server_name):
     return f"{_client_url(server_name)}/LikeProfile"
 
 
-async def send_like(encrypted_uid, token, url):
+async def send_like(session, encrypted_uid, token, url):
     try:
         edata = bytes.fromhex(encrypted_uid)
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, data=edata, headers=_get_headers(token),
-                                    timeout=20) as response:
-                return response.status
+        async with session.post(
+            url,
+            data=edata,
+            headers=_get_headers(token),
+            timeout=aiohttp.ClientTimeout(total=15),
+            ssl=False
+        ) as response:
+            body = await response.read()
+            return response.status, len(body)
+    except asyncio.TimeoutError:
+        return 408, 0
     except Exception:
-        return 500
+        return 500, 0
 
 
-async def process_account(target_uid, encrypted_uid, account, url, semaphore):
+async def process_account(session, target_uid, encrypted_uid, account, url, semaphore):
+    """हर एक अकाउंट अलग से चलेगा — एक फेल होने पर दूसरे पर असर नहीं पड़ेगा"""
     async with semaphore:
-        token = await get_valid_token(account['uid'], account['password'])
-        if not token:
-            return 500, account['uid']
+        try:
+            token, token_status = await get_valid_token(session, account['uid'], account['password'])
+            if not token:
+                print(f"❌ [{account['uid']}] Token Failed: {token_status}")
+                return {"uid": account['uid'], "status": 0, "reason": token_status}
 
-        status = await send_like(encrypted_uid, token, url)
-        if status == 200:
-            liked_cache[target_uid].add(account['uid'])
-        return status, account['uid']
+            http_status, body_len = await send_like(session, encrypted_uid, token, url)
+            if http_status == 200:
+                liked_cache[target_uid].add(account['uid'])
+                print(f"✅ [{account['uid']}] Like Request HTTP 200 (resp_bytes={body_len})")
+                return {"uid": account['uid'], "status": 200, "reason": "HTTP_200_OK"}
+            else:
+                print(f"⚠️ [{account['uid']}] Like Request Failed: HTTP {http_status}")
+                return {"uid": account['uid'], "status": http_status, "reason": f"LIKE_HTTP_{http_status}"}
+        except Exception as e:
+            return {"uid": account['uid'], "status": 500, "reason": f"ERR:{type(e).__name__}"}
 
 
-async def send_all_likes(target_uid, server_name, url):
+async def send_all_likes(target_uid, server_name, url, accounts):
     protobuf_message = create_protobuf_message(target_uid, server_name)
     encrypted_uid    = encrypt_message(protobuf_message)
-
-    accounts = load_accounts(server_name)
-    if not accounts:
-        return {'success': 0, 'failed': 0, 'total': 0,
-                'already_liked': 0, 'fresh_used': 0}
 
     already_liked = liked_cache.get(target_uid, set())
     fresh_accounts = [acc for acc in accounts if acc['uid'] not in already_liked]
 
-    print(f"📊 Total: {len(accounts)} | Fresh: {len(fresh_accounts)} | Liked: {len(already_liked)}")
+    print(f"📊 Total: {len(accounts)} | Fresh: {len(fresh_accounts)} | Already Liked: {len(already_liked)}")
 
     if not fresh_accounts:
-        return {'success': 0, 'failed': 0, 'total': len(accounts),
-                'already_liked': len(already_liked), 'fresh_used': 0}
+        return {
+            'http_200_success': 0,
+            'failed': 0,
+            'total_accounts': len(accounts),
+            'already_liked_cached': len(already_liked),
+            'attempted_now': 0,
+            'failure_reasons': {}
+        }
 
     random.shuffle(fresh_accounts)
     semaphore = asyncio.Semaphore(25)
     batch = fresh_accounts[:2000]
-    tasks = [process_account(target_uid, encrypted_uid, acc, url, semaphore)
-             for acc in batch]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    successful = failed = 0
+    connector = aiohttp.TCPConnector(ssl=False, limit=50)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        tasks = [
+            process_account(session, target_uid, encrypted_uid, acc, url, semaphore)
+            for acc in batch
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    http_200_count = 0
+    failed_count = 0
+    failure_reasons = defaultdict(int)
+
     for r in results:
-        if isinstance(r, tuple) and r[0] == 200:
-            successful += 1
+        if isinstance(r, dict):
+            if r.get("status") == 200:
+                http_200_count += 1
+            else:
+                failed_count += 1
+                failure_reasons[r.get("reason", "UNKNOWN")] += 1
         else:
-            failed += 1
+            failed_count += 1
+            failure_reasons["TASK_EXCEPTION"] += 1
 
     return {
-        'success': successful,
-        'failed': failed,
-        'total': len(accounts),
-        'already_liked': len(already_liked),
-        'fresh_used': len(batch),
+        'http_200_success': http_200_count,
+        'failed': failed_count,
+        'total_accounts': len(accounts),
+        'already_liked_cached': len(already_liked),
+        'attempted_now': len(batch),
+        'failure_reasons': dict(failure_reasons)
     }
+
+
+async def find_working_check_token(accounts):
+    """सभी अकाउंट्स में से जो भी पहला अकाउंट काम कर रहा हो, उससे टोकन निकालेगा"""
+    connector = aiohttp.TCPConnector(ssl=False)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        for account in accounts:
+            token, reason = await get_valid_token(session, account['uid'], account['password'])
+            if token:
+                print(f"✅ Check Token ready from UID: {account['uid']}")
+                return token
+    return None
 
 
 # ============== ROUTES ================
@@ -292,7 +331,7 @@ def home():
         "token_cache_ttl": f"{TOKEN_CACHE_TTL}s (4 hours)",
         "channel": "t.me/rajvardhan_12",
         "endpoints": {
-            "/like": "?uid=UID&server_name=BD&key=raj",
+            "/like": "?uid=UID&server_name=IND&key=raj",
             "/reset-cache": "?key=raj",
         },
     })
@@ -314,7 +353,7 @@ def handle_requests():
     if server_name not in valid_servers:
         return jsonify({"error": f"Invalid server. Use: {valid_servers}"}), 400
 
-    accounts = load_accounts(server_name) or load_accounts("IND")
+    accounts = load_accounts(server_name)
     if not accounts:
         return jsonify({"error": f"No accounts found for server {server_name}"}), 500
 
@@ -328,15 +367,10 @@ def handle_requests():
         return jsonify({"error": "Daily limit reached",
                         "remains": f"(0/{KEY_LIMIT})"}), 429
 
-    # ===== Get a check token =====
-    check_token = None
-    for account in accounts[:5]:
-        check_token = run_async(get_valid_token(account['uid'], account['password']))
-        if check_token:
-            print(f"✅ Token generated with UID: {account['uid']}")
-            break
+    # ===== Get a working check token (scans all accounts, not just first 5) =====
+    check_token = run_async(find_working_check_token(accounts))
     if not check_token:
-        return jsonify({"error": "Token generation failed - no valid accounts"}), 500
+        return jsonify({"error": "Token generation failed - no valid accounts working"}), 500
 
     encrypted_uid = enc(uid)
 
@@ -350,9 +384,12 @@ def handle_requests():
     except Exception:
         return jsonify({"error": "Data parsing failed", "status": 0}), 200
 
-    # ===== Send likes =====
+    # ===== Send likes across all accounts independently =====
     like_url = _like_url(server_name)
-    run_async(send_all_likes(uid, server_name, like_url))
+    send_stats = run_async(send_all_likes(uid, server_name, like_url, accounts))
+
+    # सर्वर को लाइक काउंट अपडेट करने के लिए छोटा सा समय दें
+    time.sleep(1.5)
 
     # ===== After like =====
     after = get_player_info(encrypted_uid, server_name, check_token)
@@ -367,7 +404,7 @@ def handle_requests():
         player_name  = str(after_data['AccountInfo']['PlayerNickname'])
 
         like_given = after_like - before_like
-        status     = 1 if like_given != 0 else 2
+        status     = 1 if like_given > 0 else 2
 
         if like_given > 0:
             tracker[client_ip][0] += 1
@@ -376,13 +413,21 @@ def handle_requests():
         remains = KEY_LIMIT - count
 
         return jsonify({
-            "LikesGivenByAPI":   like_given,
-            "LikesafterCommand": after_like,
+            "LikesGivenByAPI":    like_given,
+            "LikesafterCommand":  after_like,
             "LikesbeforeCommand": before_like,
-            "PlayerNickname":    player_name,
-            "UID":               player_id,
-            "status":            status,
-            "remains":           f"({remains}/{KEY_LIMIT})",
+            "PlayerNickname":     player_name,
+            "UID":                player_id,
+            "status":             status,
+            "remains":            f"({remains}/{KEY_LIMIT})",
+            "AccountsStats": {
+                "TotalAccounts":       send_stats['total_accounts'],
+                "AttemptedNow":        send_stats['attempted_now'],
+                "HTTP_200_Success":    send_stats['http_200_success'],
+                "FailedAccounts":      send_stats['failed'],
+                "AlreadyLikedCached":  send_stats['already_liked_cached'],
+                "FailureReasons":      send_stats['failure_reasons']
+            }
         })
     except Exception as e:
         return jsonify({"error": str(e), "status": 0}), 500
@@ -393,7 +438,11 @@ def reset_cache():
     if request.args.get("key") != API_KEY:
         return jsonify({"error": "Invalid key"}), 403
     liked_cache.clear()
-    return jsonify({"message": "Cache cleared", "Channel": "t.me/rajvardhan_12"})#RishantAPIs
+    TOKEN_CACHE.clear()
+    return jsonify({
+        "message": "Both liked_cache and TOKEN_CACHE cleared",
+        "Channel": "t.me/rajvardhan_12"
+    })
 
 
 # ============= ENTRY POINT ==============
