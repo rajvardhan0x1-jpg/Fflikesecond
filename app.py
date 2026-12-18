@@ -27,10 +27,10 @@ BD_CLIENT_URL  = "https://clientbp.ppmainecoonghj.com"
 IND_CLIENT_URL = "https://clientbp.freefireind.in"
 US_CLIENT_URL  = "https://client.us.freefiremobile.com"
 
-OB55_USER_AGENT       = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
-OB55_X_GA_SV          = "1794159117"
-OB55_X_UNITY_VERSION  = "2018.4.12f1"
-OB55_RELEASE_VERSION  = "OB55"
+OB56_USER_AGENT       = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+OB56_X_GA_SV          = "OB56_X_GA_SV_HERE"  # Put exact OB56 X-GA-SV value if changed
+OB56_X_UNITY_VERSION  = "2018.4.12f1"
+OB56_RELEASE_VERSION  = "OB56"
 
 KEY_LIMIT       = 90
 TOKEN_CACHE_TTL = 4 * 60 * 60
@@ -179,15 +179,15 @@ def decode_protobuf(binary):
 # ============== API CALLS ==============
 def _get_headers(token):
     return {
-        'User-Agent': OB55_USER_AGENT,
+        'User-Agent': OB56_USER_AGENT,
         'Accept': "*/*",
         'Accept-Encoding': "deflate, gzip",
-        'X-GA-SV': OB55_X_GA_SV,
+        'X-GA-SV': OB56_X_GA_SV,
         'Authorization': f"Bearer {token}",
         'X-GA': "v1 1",
-        'ReleaseVersion': OB55_RELEASE_VERSION,
+        'ReleaseVersion': OB56_RELEASE_VERSION,
         'Content-Type': "application/x-www-form-urlencoded",
-        'X-Unity-Version': OB55_X_UNITY_VERSION,
+        'X-Unity-Version': OB56_X_UNITY_VERSION,
     }
 
 
@@ -331,7 +331,7 @@ async def find_working_check_token(accounts):
 def home():
     return jsonify({
         "status": "online",
-        "api": "RDX UID PASS LIKE API (OB55)",
+        "api": "RDX UID PASS LIKE API (OB56)",
         "token_cache_ttl": f"{TOKEN_CACHE_TTL}s (4 hours)",
         "channel": "t.me/rajvardhan_12",
         "endpoints": {
@@ -451,6 +451,6 @@ def reset_cache():
 
 # ============= ENTRY POINT ==============
 if __name__ == '__main__':
-    print("🚀 Server started - Smart Like System! (OB55 | 4H Token Cache)")
+    print("🚀 Server started - Smart Like System! (OB56 | 4H Token Cache)")
     print(f"⏱️  Token Cache TTL = {TOKEN_CACHE_TTL}s (4 hours)")
     app.run(host='0.0.0.0', port=5069, debug=False, use_reloader=False)
