@@ -28,16 +28,19 @@ DEFAULT_BD_CLIENT_URL  = "https://clientbp.ggpolarbear.com"
 DEFAULT_IND_CLIENT_URL = "https://client.ind.freefiremobile.com"
 DEFAULT_US_CLIENT_URL  = "https://client.us.freefiremobile.com"
 
+OB_AES_KEY = b'4>!?DMF*4U+:T$.4'
+OB_AES_IV  = b'tru1*eN!tIC.b}j~'
+
 OB_USER_AGENT       = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 OB_X_GA_SV          = "1794159117"
 OB_X_UNITY_VERSION  = "2018.4.12f1"
 DEFAULT_RELEASE_VER = "OB56"
 
-KEY_LIMIT         = 90
-TOKEN_CACHE_TTL   = 4 * 60 * 60
-FAILED_TTL        = 300
+KEY_LIMIT          = 90
+TOKEN_CACHE_TTL    = 4 * 60 * 60
+FAILED_TTL         = 300
 AUTO_SYNC_INTERVAL = 30 * 60  # हर 30 मिनट में ऑटो-चेक
-BASE_DIR          = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR           = os.path.dirname(os.path.abspath(__file__))
 
 # ============== APP =============
 app = Flask(__name__)
@@ -214,9 +217,7 @@ async def get_valid_token(session, uid, password):
 
 
 def encrypt_message(plaintext):
-    key = b'Yg&tc%DEuh6%Zc^8'
-    iv  = b'6oyZDr22E3ychjM%'
-    cipher = AES.new(key, AES.MODE_CBC, iv)
+    cipher = AES.new(OB_AES_KEY, AES.MODE_CBC, OB_AES_IV)
     padded = pad(plaintext, AES.block_size)
     return binascii.hexlify(cipher.encrypt(padded)).decode('utf-8')
 
@@ -242,7 +243,8 @@ def decode_protobuf(binary):
         items = like_count_pb2.Info()
         items.ParseFromString(binary)
         return items
-    except Exception:
+    except Exception as e:
+        print(f"[PROTO-ERR] {e} | BytesLen={len(binary) if binary else 0}")
         return None
 
 
@@ -276,10 +278,20 @@ def get_player_info(encrypted_uid, server_name, token):
     try:
         edata = bytes.fromhex(encrypted_uid)
         url = f"{_client_url(server_name)}/GetPlayerPersonalShow"
-        response = requests.post(url, data=edata, headers=_get_headers(token),
-                                 verify=False, timeout=12)
+        response = requests.post(
+            url,
+            data=edata,
+            headers=_get_headers(token),
+            verify=False,
+            timeout=12
+        )
+        print(f"[INFO] {server_name} -> HTTP {response.status_code} | Bytes={len(response.content)} | URL={url}")
+        if response.status_code != 200:
+            print(f"[INFO-BODY] {response.text[:160]}")
+            return None
         return decode_protobuf(response.content)
-    except Exception:
+    except Exception as e:
+        print(f"[INFO-EXC] {e}")
         return None
 
 
