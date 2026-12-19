@@ -20,22 +20,24 @@ import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ============ CONFIG ==============
-API_KEY        = "raj"
-JWT_API_URL    = "https://all-in-one-jwt.vercel.app/token"
+API_KEY          = "raj"
+JWT_API_URL      = "https://all-in-one-jwt.vercel.app/token"
+AUTO_UPDATE_URL  = "https://auto-update-devil.vercel.app/"
 
-BD_CLIENT_URL  = "https://clientbp.ppmainecoonghj.com"
-IND_CLIENT_URL = "https://clientbp.freefireind.in"
-US_CLIENT_URL  = "https://client.us.freefiremobile.com"
+DEFAULT_BD_CLIENT_URL  = "https://clientbp.ggpolarbear.com"
+DEFAULT_IND_CLIENT_URL = "https://client.ind.freefiremobile.com"
+DEFAULT_US_CLIENT_URL  = "https://client.us.freefiremobile.com"
 
-OB56_USER_AGENT       = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
-OB56_X_GA_SV          = "1794159117"
-OB56_X_UNITY_VERSION  = "2018.4.12f1"
-OB56_RELEASE_VERSION  = "OB56"
+OB_USER_AGENT       = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+OB_X_GA_SV          = "1794159117"
+OB_X_UNITY_VERSION  = "2018.4.12f1"
+DEFAULT_RELEASE_VER = "OB56"
 
-KEY_LIMIT       = 90
-TOKEN_CACHE_TTL = 4 * 60 * 60
-FAILED_TTL      = 300
-BASE_DIR        = os.path.dirname(os.path.abspath(__file__))
+KEY_LIMIT         = 90
+TOKEN_CACHE_TTL   = 4 * 60 * 60
+FAILED_TTL        = 300
+AUTO_SYNC_INTERVAL = 30 * 60  # हर 30 मिनट में ऑटो-चेक
+BASE_DIR          = os.path.dirname(os.path.abspath(__file__))
 
 # ============== APP =============
 app = Flask(__name__)
@@ -44,6 +46,19 @@ TOKEN_CACHE     = {}
 FAILED_ACCOUNTS = {}
 tracker         = defaultdict(lambda: [0, time.time()])
 liked_cache     = defaultdict(set)
+
+GAME_CONFIG = {
+    "release_version": DEFAULT_RELEASE_VER,
+    "current_version": "1.135.3",
+    "play_version": "1.135.1",
+    "client_urls": {
+        "BD": DEFAULT_BD_CLIENT_URL,
+        "IND": DEFAULT_IND_CLIENT_URL,
+        "US": DEFAULT_US_CLIENT_URL,
+    },
+    "last_synced": 0.0,
+    "source": "default",
+}
 
 
 # ============ HELPERS ============
@@ -60,6 +75,49 @@ def run_async(coro):
 def get_today_midnight_timestamp():
     now = datetime.now()
     return datetime(now.year, now.month, now.day).timestamp()
+
+
+def sync_game_config(force=False):
+    now = time.time()
+    if not force and (now - GAME_CONFIG["last_synced"] < AUTO_SYNC_INTERVAL):
+        return GAME_CONFIG
+
+    try:
+        resp = requests.get(AUTO_UPDATE_URL, timeout=8, verify=False)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict):
+                rel_ver = str(data.get("latest_release_version") or "").strip()
+                if rel_ver:
+                    GAME_CONFIG["release_version"] = rel_ver
+
+                if data.get("current_version"):
+                    GAME_CONFIG["current_version"] = str(data["current_version"]).strip()
+                if data.get("play_version"):
+                    GAME_CONFIG["play_version"] = str(data["play_version"]).strip()
+
+                c_urls = data.get("client_url")
+                if isinstance(c_urls, dict):
+                    ind_u = str(c_urls.get("ind") or "").strip().rstrip("/")
+                    us_u  = str(c_urls.get("us") or "").strip().rstrip("/")
+                    etc_u = str(c_urls.get("etc") or c_urls.get("bd") or "").strip().rstrip("/")
+                    if ind_u:
+                        GAME_CONFIG["client_urls"]["IND"] = ind_u
+                    if us_u:
+                        GAME_CONFIG["client_urls"]["US"] = us_u
+                    if etc_u:
+                        GAME_CONFIG["client_urls"]["BD"] = etc_u
+
+                GAME_CONFIG["last_synced"] = now
+                GAME_CONFIG["source"] = "auto-update-api"
+                print(
+                    f"🔄 [AUTO-UPDATE] Synced -> Release={GAME_CONFIG['release_version']} | "
+                    f"IND={GAME_CONFIG['client_urls']['IND']} | BD={GAME_CONFIG['client_urls']['BD']}"
+                )
+    except Exception as e:
+        print(f"⚠️ [AUTO-UPDATE] Sync skipped/failed ({e}) — using current config")
+
+    return GAME_CONFIG
 
 
 def _account_file(server_name):
@@ -191,25 +249,27 @@ def decode_protobuf(binary):
 # ============== API CALLS ==============
 def _get_headers(token):
     return {
-        'User-Agent': OB56_USER_AGENT,
+        'User-Agent': OB_USER_AGENT,
         'Accept': "*/*",
         'Accept-Encoding': "deflate, gzip",
-        'X-GA-SV': OB56_X_GA_SV,
+        'X-GA-SV': OB_X_GA_SV,
         'Authorization': f"Bearer {token}",
         'X-GA': "v1 1",
-        'ReleaseVersion': OB56_RELEASE_VERSION,
+        'ReleaseVersion': GAME_CONFIG["release_version"],
         'Content-Type': "application/x-www-form-urlencoded",
-        'X-Unity-Version': OB56_X_UNITY_VERSION,
+        'X-Unity-Version': OB_X_UNITY_VERSION,
     }
 
 
 def _client_url(server_name):
+    sync_game_config(force=False)
+    urls = GAME_CONFIG["client_urls"]
     if server_name == "IND":
-        return IND_CLIENT_URL
+        return urls["IND"]
     elif server_name in {"BR", "US", "SAC", "NA"}:
-        return US_CLIENT_URL
+        return urls["US"]
     else:
-        return BD_CLIENT_URL
+        return urls["BD"]
 
 
 def get_player_info(encrypted_uid, server_name, token):
@@ -341,21 +401,40 @@ async def find_working_check_token(accounts):
 # ============== ROUTES ================
 @app.route('/', methods=['GET'])
 def home():
+    sync_game_config(force=False)
     return jsonify({
         "status": "online",
-        "api": "RDX UID PASS LIKE API (OB56)",
+        "api": f"RDX UID PASS LIKE API ({GAME_CONFIG['release_version']})",
+        "release_version": GAME_CONFIG["release_version"],
+        "current_version": GAME_CONFIG["current_version"],
+        "client_urls": GAME_CONFIG["client_urls"],
+        "auto_update_source": GAME_CONFIG["source"],
         "token_cache_ttl": f"{TOKEN_CACHE_TTL}s (4 hours)",
         "failed_cooldown": f"{FAILED_TTL}s",
         "channel": "t.me/rajvardhan_12",
         "endpoints": {
             "/like": "?uid=UID&server_name=IND&key=raj&max_likes=5",
+            "/sync-update": "?key=raj",
             "/reset-cache": "?key=raj",
         },
     })
 
 
+@app.route('/sync-update', methods=['GET'])
+def manual_sync_update():
+    if request.args.get("key") != API_KEY:
+        return jsonify({"error": "Invalid key"}), 403
+    cfg = sync_game_config(force=True)
+    return jsonify({
+        "message": "Game config synced from auto-update API",
+        "config": cfg,
+    })
+
+
 @app.route('/like', methods=['GET'])
 def handle_requests():
+    sync_game_config(force=False)
+
     uid           = request.args.get("uid")
     server_name   = request.args.get("server_name", "").upper()
     key           = request.args.get("key")
@@ -457,14 +536,19 @@ def reset_cache():
     liked_cache.clear()
     TOKEN_CACHE.clear()
     FAILED_ACCOUNTS.clear()
+    sync_game_config(force=True)
     return jsonify({
-        "message": "liked_cache, TOKEN_CACHE, and FAILED_ACCOUNTS cleared",
+        "message": "liked_cache, TOKEN_CACHE, and FAILED_ACCOUNTS cleared + game config synced",
+        "release_version": GAME_CONFIG["release_version"],
+        "client_urls": GAME_CONFIG["client_urls"],
         "Channel": "t.me/rajvardhan_12"
     })
 
 
 # ============= ENTRY POINT ==============
 if __name__ == '__main__':
-    print(f"🚀 Server started - Smart Like System! ({OB56_RELEASE_VERSION} | 4H Token Cache)")
+    sync_game_config(force=True)
+    print(f"🚀 Server started - Smart Like System! ({GAME_CONFIG['release_version']} | 4H Token Cache)")
+    print(f"🌐 Client URLs: {GAME_CONFIG['client_urls']}")
     print(f"⏱️  Token Cache TTL = {TOKEN_CACHE_TTL}s (4 hours)")
     app.run(host='0.0.0.0', port=5069, debug=False, use_reloader=False)
