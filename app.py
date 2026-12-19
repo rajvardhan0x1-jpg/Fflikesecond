@@ -28,20 +28,22 @@ IND_CLIENT_URL = "https://clientbp.freefireind.in"
 US_CLIENT_URL  = "https://client.us.freefiremobile.com"
 
 OB56_USER_AGENT       = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
-OB56_X_GA_SV          = "OB56_X_GA_SV_HERE"  # Put exact OB56 X-GA-SV value if changed
+OB56_X_GA_SV          = "1794159117"
 OB56_X_UNITY_VERSION  = "2018.4.12f1"
 OB56_RELEASE_VERSION  = "OB56"
 
 KEY_LIMIT       = 90
 TOKEN_CACHE_TTL = 4 * 60 * 60
+FAILED_TTL      = 300
 BASE_DIR        = os.path.dirname(os.path.abspath(__file__))
 
 # ============== APP =============
 app = Flask(__name__)
 
-TOKEN_CACHE  = {}
-tracker      = defaultdict(lambda: [0, time.time()])
-liked_cache  = defaultdict(set)
+TOKEN_CACHE     = {}
+FAILED_ACCOUNTS = {}
+tracker         = defaultdict(lambda: [0, time.time()])
+liked_cache     = defaultdict(set)
 
 
 # ============ HELPERS ============
@@ -116,11 +118,17 @@ async def generate_jwt_token(session, uid, password):
             if response.status == 200:
                 data = await response.json(content_type=None)
                 if isinstance(data, dict):
-                    return data.get('jwt_token') or data.get('token'), "OK"
+                    token = data.get('jwt_token') or data.get('token')
+                    if token:
+                        FAILED_ACCOUNTS.pop(uid, None)
+                        return token, "OK"
+            FAILED_ACCOUNTS[uid] = time.time()
             return None, f"JWT_HTTP_{response.status}"
     except asyncio.TimeoutError:
+        FAILED_ACCOUNTS[uid] = time.time()
         return None, "JWT_TIMEOUT"
     except Exception as e:
+        FAILED_ACCOUNTS[uid] = time.time()
         return None, f"JWT_ERR:{type(e).__name__}"
 
 
@@ -130,6 +138,10 @@ async def get_valid_token(session, uid, password):
         remaining = (cached["expires_at"] - datetime.now(timezone.utc)).total_seconds()
         if remaining > 0:
             return cached["token"], "CACHE_HIT"
+
+    now = time.time()
+    if uid in FAILED_ACCOUNTS and (now - FAILED_ACCOUNTS[uid]) < FAILED_TTL:
+        return None, "FAILED_COOLDOWN"
 
     token, reason = await generate_jwt_token(session, uid, password)
     if not token:
@@ -333,6 +345,7 @@ def home():
         "status": "online",
         "api": "RDX UID PASS LIKE API (OB56)",
         "token_cache_ttl": f"{TOKEN_CACHE_TTL}s (4 hours)",
+        "failed_cooldown": f"{FAILED_TTL}s",
         "channel": "t.me/rajvardhan_12",
         "endpoints": {
             "/like": "?uid=UID&server_name=IND&key=raj&max_likes=5",
@@ -354,7 +367,7 @@ def handle_requests():
     if not uid or not server_name:
         return jsonify({"error": "UID and server_name are required"}), 400
 
-    valid_servers = ["IND", "BR", "US", "SAC", "NA", "BD", "RU"]
+    valid_servers = ["IND", "BR", "US", "SAC", "NA", "BD", "RU", "ID", "ME", "PK"]
     if server_name not in valid_servers:
         return jsonify({"error": f"Invalid server. Use: {valid_servers}"}), 400
 
@@ -443,14 +456,15 @@ def reset_cache():
         return jsonify({"error": "Invalid key"}), 403
     liked_cache.clear()
     TOKEN_CACHE.clear()
+    FAILED_ACCOUNTS.clear()
     return jsonify({
-        "message": "Both liked_cache and TOKEN_CACHE cleared",
+        "message": "liked_cache, TOKEN_CACHE, and FAILED_ACCOUNTS cleared",
         "Channel": "t.me/rajvardhan_12"
     })
 
 
 # ============= ENTRY POINT ==============
 if __name__ == '__main__':
-    print("🚀 Server started - Smart Like System! (OB56 | 4H Token Cache)")
+    print(f"🚀 Server started - Smart Like System! ({OB56_RELEASE_VERSION} | 4H Token Cache)")
     print(f"⏱️  Token Cache TTL = {TOKEN_CACHE_TTL}s (4 hours)")
     app.run(host='0.0.0.0', port=5069, debug=False, use_reloader=False)
